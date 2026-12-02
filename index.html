@@ -161,12 +161,14 @@ async function firebaseApi(){
     saveMeta: m => fs.setDoc(metaRef, m),
     getPins: async () => { const s = await fs.getDoc(pinsRef); return s.exists() ? (s.data().pins || {}) : {}; },
     savePins: p => fs.setDoc(pinsRef, { pins: p }),
-    submit: async ({ sid, mid, date, data }) => {
+    submit: async ({ sid, mid, date, data, stamp }) => {
       const b = fs.writeBatch(db);
       b.set(fs.doc(db,'photos',`${sid}_${mid}_${date}`), { sid, mid, date, data, at: fs.serverTimestamp() });
-      b.set(progRef, { p: { [sid]: { [mid]: fs.arrayUnion(date) } } }, { merge: true });
+      const up = { [mid]: fs.arrayUnion(date) }; if (stamp) up._st = fs.arrayUnion(stamp);
+      b.set(progRef, { p: { [sid]: up } }, { merge: true });
       await b.commit();
     },
+    confirm: async (sid, ns) => fs.setDoc(progRef, { p: { [sid]: { _ok: fs.arrayUnion(...ns) } } }, { merge: true }),
     getPhoto: async id => { const s = await fs.getDoc(fs.doc(db,'photos',id)); return s.exists() ? s.data().data : null; },
     remove: async ({ sid, mid, date }) => {
       const b = fs.writeBatch(db);
@@ -187,12 +189,14 @@ function demoApi(){
     saveMeta: async m => { put('meta', m); emit(); },
     getPins: async () => get('pins') || {},
     savePins: async p => put('pins', p),
-    submit: async ({ sid, mid, date, data }) => {
+    submit: async ({ sid, mid, date, data, stamp }) => {
       const id = `${sid}_${mid}_${date}`; const photos = get('photos') || {};
       if (photos[id]) { const e = new Error('exists'); e.code = 'permission-denied'; throw e; }
       photos[id] = data; put('photos', photos);
-      const p = get('prog') || {}; p[sid] = p[sid] || {}; p[sid][mid] = [...new Set([...(p[sid][mid] || []), date])]; put('prog', p); emit();
+      const p = get('prog') || {}; p[sid] = p[sid] || {}; p[sid][mid] = [...new Set([...(p[sid][mid] || []), date])];
+      if (stamp) p[sid]._st = [...new Set([...(p[sid]._st || []), stamp])]; put('prog', p); emit();
     },
+    confirm: async (sid, ns) => { const p = get('prog') || {}; p[sid] = p[sid] || {}; p[sid]._ok = [...new Set([...(p[sid]._ok || []), ...ns])]; put('prog', p); emit(); },
     getPhoto: async id => (get('photos') || {})[id] || null,
     remove: async ({ sid, mid, date }) => {
       const photos = get('photos') || {}; delete photos[`${sid}_${mid}_${date}`]; put('photos', photos);
@@ -240,6 +244,13 @@ const cont = () => meta?.cont || CONT_DEFAULT;
 const contActive = () => !!cont().on && today() >= cont().start;
 const contTotal = sid => cont().missions.reduce((a, m) => a + cnt(sid, m.id), 0);
 const contStamps = sid => Math.floor(contTotal(sid) / NEED);
+function stampEvents(sid){
+  const n = contStamps(sid), log = {}, ok = new Set(prog[sid]?._ok || []);
+  (prog[sid]?._st || []).forEach(e => { const [k, d] = String(e).split('|'); if (!log[k]) log[k] = d; });
+  const ds = cont().missions.flatMap(m => datesOf(sid, m.id)).sort();
+  return Array.from({ length: n }, (_, i) => { const k = i + 1, real = log[k]; return { n: k, day: real || ds[k * NEED - 1], est: !real, ok: ok.has(k) }; });
+}
+let stampDay = today();
 const allMissionsOf = s => [...missionsOf(s), ...cont().missions];
 
 /* ---------------- 화면: 미션 현황 ---------------- */
@@ -253,7 +264,7 @@ const AWARDS = [
 ];
 const awardOf = k => AWARDS.find(a => a.k === k);
 function awardScores(gs, sts){
-  const all = []; sts.forEach(s => Object.values(prog[s.id] || {}).forEach(ds => all.push(...ds)));
+  const all = []; sts.forEach(s => Object.entries(prog[s.id] || {}).forEach(([k, ds]) => { if (k[0] !== '_') all.push(...ds); }));
   all.sort(); const first = all[0], last = all[all.length - 1];
   const mid = first ? new Date((new Date(first).getTime() + new Date(last).getTime()) / 2) : null;
   const midS = mid ? ymd(mid) : '';
@@ -302,9 +313,10 @@ function renderStatus(){
     body = `<div class="card" style="padding:16px 20px;margin-bottom:16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between">
       <div><p style="font-family:'DgB';font-size:22px">지구력 이어가기</p><p class="hint">${esc(cont().missions.map(m => m.text).join(' · '))} 중 무엇이든 인증 ${NEED}번마다 도장 1개! (${md(cont().start)}부터)</p></div>
       <div class="stats" style="margin:0"><span class="stat">우리 반 인증 <b>${tot}</b>번</span><span class="stat">도장 <b>${st}</b>개</span></div></div>
-    <div class="grid">${sts.map(s => { const t = contTotal(s.id), n = contStamps(s.id);
+    ${renderStampAlerts(sts)}
+    <div class="grid">${sts.map(s => { const t = contTotal(s.id), n = contStamps(s.id), isNew = stampEvents(s.id).some(e => e.day === today() && !e.est);
       return `<button class="card scard" data-cont="${s.id}">
-        <div class="nm"><b>${s.no}. ${esc(s.name)}</b><span class="hint">인증 ${t}번</span></div>
+        <div class="nm"><b>${s.no}. ${esc(s.name)}${isNew ? ' <span class="chip" style="background:#FF4810;color:#fff">NEW</span>' : ''}</b><span class="hint">인증 ${t}번</span></div>
         <div class="row" style="gap:8px">${stampSvg(40)}<span style="font-family:'DgB';font-size:22px">${n}</span><span class="hint">개</span></div>
         <div class="mrow"><span class="t">다음 도장까지</span>${dots(t % NEED)}</div>
       </button>`; }).join('')}</div>`;
@@ -344,6 +356,22 @@ function openStudent(sid){
         ${ds.slice(3).map(d => `<button class="slot" data-photo="${s.id}|${m.id}|${d}">${md(d)}</button>`).join('')}</div>
     </div>`; }).join('') || '<p class="hint">모둠 미션이 아직 없어요.</p>'}
   </div></div>`;
+}
+function renderStampAlerts(sts){
+  const ev = sts.flatMap(s => stampEvents(s.id).map(e => ({ ...e, s })));
+  const dayList = ev.filter(e => e.day === stampDay).sort((a, b) => a.s.no - b.s.no);
+  const todo = ev.filter(e => !e.ok).sort((a, b) => (a.day || '').localeCompare(b.day || '') || a.s.no - b.s.no);
+  const row = (e, btn) => `<div class="member" style="gap:10px"><span><b style="font-family:'DgB';font-weight:400">${esc(e.s.name)}</b> · ${e.n}번째 도장</span><span class="row" style="gap:8px"><span class="hint">${e.day ? md(e.day) : ''}${e.est ? ' (추정)' : ''}</span>${btn ? (e.ok ? '<span class="chip" style="background:#fff">확인함</span>' : `<button class="btn small" data-okstamp="${e.s.id}|${e.n}">확인했어요</button>`) : ''}</span></div>`;
+  return `<div class="card" style="padding:16px 20px;margin-bottom:16px">
+    <div class="row" style="justify-content:space-between"><p style="font-family:'DgB';font-size:21px">새 도장 알림</p>
+      <label class="row" style="gap:8px;font-family:'DgB';font-size:16px">날짜<input class="in" type="date" id="stampDayIn" value="${stampDay}" max="${today()}" style="min-height:40px;font-size:16px;padding:4px 8px;width:auto"></label></div>
+    <p class="hint" style="margin:4px 0 6px">${stampDay === today() ? '오늘' : md(stampDay)} 새로 도장을 받은 학생 ${dayList.length}명</p>
+    ${dayList.map(e => row(e, teacher)).join('') || '<p class="hint">이 날 새로 받은 도장이 없어요.</p>'}
+    ${teacher ? `<div style="margin-top:16px;padding-top:12px;border-top:3px dotted #c9c4bb">
+      <div class="row" style="justify-content:space-between"><p style="font-family:'DgB';font-size:18px">아직 확인하지 않은 도장 ${todo.length}개</p>${todo.length ? `<button class="btn small sun" data-okall>모두 확인했어요</button>` : ''}</div>
+      ${todo.map(e => row(e, true)).join('') || '<p class="hint">모두 확인했어요!</p>'}
+      <p class="hint" style="margin-top:6px">'(추정)'은 이 기능을 만들기 전에 받은 도장이라 인증 날짜로 계산한 날이에요. 이 목록은 선생님(설정 잠금 해제)에게만 보여요.</p></div>` : ''}
+  </div>`;
 }
 function openCont(sid){
   const s = students().find(x => x.id === sid); if (!s) return;
@@ -444,7 +472,8 @@ async function send(){
   if (datesOf(s.id, m.id).includes(form.date)) { form.msg = '이 미션은 이 날짜에 이미 인증했어요. 다른 날에 또 도전해요!'; return render(); }
   form.busy = true; form.msg = ''; render();
   try {
-    await api.submit({ sid: s.id, mid: m.id, date: form.date, data: form.photo });
+    const nextTotal = isCont ? contTotal(s.id) + 1 : 0;
+    await api.submit({ sid: s.id, mid: m.id, date: form.date, data: form.photo, stamp: isCont && nextTotal % NEED === 0 ? `${nextTotal / NEED}|${today()}` : null });
     const after = [...new Set([...datesOf(s.id, m.id), form.date])].length;
     prog[s.id] = prog[s.id] || {}; prog[s.id][m.id] = [...new Set([...(prog[s.id][m.id] || []), form.date])];
     form = { mid: null, date: form.date, photo: null, busy: false, msg: '' };
@@ -626,6 +655,8 @@ app.addEventListener('click', async e => {
   }
   const v = t.closest('[data-view]'); if (v) { view = v.dataset.view; ss.set('view', view); return render(); }
   const st = t.closest('[data-student]'); if (st) return openStudent(st.dataset.student);
+  const ok1 = t.closest('[data-okstamp]'); if (ok1) { const [sid, n] = ok1.dataset.okstamp.split('|'); ok1.disabled = true; await api.confirm(sid, [+n]); return; }
+  if (t.closest('[data-okall]')) { if (!confirm('목록의 도장을 모두 확인한 것으로 표시할까요?')) return; const by = {}; students().forEach(s => stampEvents(s.id).filter(e => !e.ok).forEach(e => (by[s.id] = by[s.id] || []).push(e.n))); for (const [sid, ns] of Object.entries(by)) await api.confirm(sid, ns); return; }
   const ct = t.closest('[data-cont]'); if (ct) return openCont(ct.dataset.cont);
   const mb = t.closest('[data-mid]'); if (mb && !mb.disabled) { form.mid = mb.dataset.mid; form.msg = ''; return render(); }
   if (t.closest('#sendBtn')) return send();
@@ -676,6 +707,7 @@ app.addEventListener('click', async e => {
 });
 app.addEventListener('input', e => {
   const t = e.target;
+  if (t.id === 'stampDayIn') { stampDay = t.value || today(); return render(); }
   if (t.id === 'dateIn') { form.date = t.value || today(); form.mid = null; form.msg = ''; return render(); }
   if (!draft) return;
   if (t.dataset.ctext) draft.cont.missions.find(m => m.id === t.dataset.ctext).text = t.value;
